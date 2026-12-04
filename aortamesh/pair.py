@@ -230,7 +230,7 @@ def truegrid_wall(X, T, out_dir, name, exe):
     L += ["endpart", "merge", "stp 0.001", "lsdyna keyword", "mof " + os.path.basename(kout), "write", "", "end"]
     open(deck, "w").write("\n".join(L) + "\n")
     with open(deck) as fin, open(os.path.join(out_dir, "manual_wall_truegrid.log"), "w") as fout:
-        subprocess.run([exe, "g=nogui"], cwd=out_dir, stdin=fin, stdout=fout, stderr=subprocess.STDOUT, timeout=300)
+        subprocess.run([os.path.abspath(exe), "g=nogui"], cwd=out_dir, stdin=fin, stdout=fout, stderr=subprocess.STDOUT, timeout=300)
     for junk in ("tsave", "tsave#", "tsave##", "tghist"):
         if os.path.exists(os.path.join(out_dir, junk)):
             os.remove(os.path.join(out_dir, junk))
@@ -347,9 +347,9 @@ def one(contours, second, out, name, T, second_solid=None, truegrid=None, leave_
         problems.append("TrueGrid wall does not match the built wall")
     # a pair that fails a check is written with NOT_READY_ in front of both names so it cannot be picked up by mistake
     pre = "NOT_READY_" if problems else ""
-    for f in os.listdir(out):
-        if f.endswith((".manual.k", ".second.k")):
-            os.remove(os.path.join(out, f))
+    for old in (f"{p}{name}.{kind}.k" for p in ("", "NOT_READY_") for kind in ("manual", "second")):
+        if os.path.exists(os.path.join(out, old)):
+            os.remove(os.path.join(out, old))
     hm.write(os.path.join(out, f"{pre}{name}.manual.k"), XM, T, f"{name} manual contours, cut to the shared length")
     hm.write(os.path.join(out, f"{pre}{name}.second.k"), XA, T, f"{name} second surface, cut to the shared length")
 
@@ -401,14 +401,23 @@ def one_with_contours(contours, second, out, name, T, **kw):
     r = one(contours, second, out, name, T, **kw)
     if not failed(r):
         return r
-    cons = read_contours(contours)
-    where = np.array(r["repair"]["manual"]["where"])
-    near = sorted(cons, key=lambda k: np.linalg.norm(cons[k].mean(0) - where))[:3]
+    where = r["repair"]["manual"]["where"]
+    if where is None:                 # no inverted element to point at (the surface only doubles back)
+        return r
+    skip = {c["contour"] for c in r["landmark_contours_left_out"]}
+    cons = {k: v for k, v in read_contours(contours).items() if k not in skip}
+    near = sorted(cons, key=lambda k: np.linalg.norm(cons[k].mean(0) - np.array(where)))[:3]
+    tried = []
     for k in near:
         try:
             r2 = one(contours, second, out, name, T, leave_out=(k,), **kw)
-        except Exception:
+        except (ValueError, RuntimeError, AssertionError, IndexError) as e:
+            tried.append(dict(contour=int(k), error=repr(e)))
             continue
         if not failed(r2):
             return r2
-    return one(contours, second, out, name, T, **kw)
+        tried.append(dict(contour=int(k), error=""))
+    r = one(contours, second, out, name, T, **kw)
+    r["contours_tried_without_success"] = tried
+    json.dump(r, open(os.path.join(out, "pair_report.json"), "w"), indent=1)
+    return r

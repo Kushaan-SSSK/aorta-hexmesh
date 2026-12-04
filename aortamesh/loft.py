@@ -217,6 +217,8 @@ def loft(csv_path, nc=80, nl=40, min_radius=4.0):
         if np.linalg.norm(P - c, axis=1).mean() < min_radius:
             continue
         rings.append((c, P))
+    if len(rings) < 3:
+        raise ValueError(f"{len(rings)} usable contours in {csv_path}; at least 3 are needed")
 
     cents = np.array([c for c, _ in rings])
     normals = np.array([np.linalg.svd(P - c, full_matrices=False)[2][2] for c, P in rings])

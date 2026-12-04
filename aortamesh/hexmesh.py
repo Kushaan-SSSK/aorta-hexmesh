@@ -166,6 +166,11 @@ def decode_template(path):
         drag = np.mean(vecs, axis=0)
         drag /= np.linalg.norm(drag)
     txt = open(path, errors="ignore").read()
+    for card in ("*ELEMENT_SOLID", "*NODE", "*SET_SEGMENT", "*END"):
+        if card not in txt:
+            raise ValueError(f"template has no {card} card")
+    if not txt.index("*ELEMENT_SOLID") < txt.index("*NODE") < txt.index("*SET_SEGMENT"):
+        raise ValueError("template must have *ELEMENT_SOLID, then *NODE, then *SET_SEGMENT")
     i_no, i_sg, i_end = txt.index("*NODE"), txt.index("*SET_SEGMENT"), txt.rindex("*END")
     return dict(inner=inner, layer=layer, step=step, hexes=H, segs=S, head=txt[:i_no], seg_text=txt[i_sg:i_end])
 
@@ -251,7 +256,7 @@ def gauss_jacobians(X, H):
 
 def bad_elements(X, H):
     """elements with a volume or a Jacobian at an integration point that is not positive"""
-    return (hex_volumes(X, H) <= 0) | (gauss_jacobians(X, H) <= 0).any(1)
+    return ~(hex_volumes(X, H) > 0) | ~(gauss_jacobians(X, H) > 0).all(1)      # written so that nan counts as bad
 
 
 def _grow(mask):
@@ -285,9 +290,10 @@ def build_repaired(G, T, normal_passes=40, surface_passes=25):
     G0 = G.copy()
     H = T["hexes"]
     grid_of = (T["inner"] - 1)[H[:, 2:]]                       # element -> its 8 inner grid points (flat index)
-    info = dict(where=[0.0, 0.0, 0.0], bad_elements_before=0, bad_elements_after=0, offset_directions_smoothed=0,
+    info = dict(where=None, bad_elements_before=0, bad_elements_after=0, offset_directions_smoothed=0,
                 largest_turn_deg=0.0, inner_points_moved=0, largest_move_mm=0.0, surface_passes=0)
     moved = np.zeros((NR, NS), bool)
+    ever_turned, largest_turn = np.zeros((NR, NS), bool), 0.0
     for sp in range(surface_passes + 1):
         N0 = vertex_normals(G)
         N, turned = N0.copy(), np.zeros((NR, NS), bool)
@@ -306,6 +312,9 @@ def build_repaired(G, T, normal_passes=40, surface_passes=25):
             mean = N + 4 * _neighbour_mean(N, False)
             mean /= np.linalg.norm(mean, axis=2, keepdims=True)
             N[turned] = mean[turned]
+        if turned.any():
+            ever_turned |= turned
+            largest_turn = max(largest_turn, float(np.degrees(np.arccos(np.clip((N * N0).sum(2), -1, 1)))[turned].max()))
         if not bad.any() or sp == surface_passes:
             break
         hit = np.zeros(NR * NS, bool)
@@ -315,9 +324,8 @@ def build_repaired(G, T, normal_passes=40, surface_passes=25):
         G[region] = 0.5 * G[region] + 0.5 * _neighbour_mean(G, True)[region]
         info["surface_passes"] = sp + 1
     info["bad_elements_after"] = int(bad.sum())
-    info["offset_directions_smoothed"] = int(turned.sum())
-    if turned.any():
-        info["largest_turn_deg"] = float(np.degrees(np.arccos(np.clip((N * N0).sum(2), -1, 1)))[turned].max())
+    info["offset_directions_smoothed"] = int(ever_turned.sum())
+    info["largest_turn_deg"] = largest_turn
     info["inner_points_moved"] = int(moved.sum())
     info["largest_move_mm"] = float(np.linalg.norm(G - G0, axis=2).max())
     return X, G, info
@@ -326,7 +334,10 @@ def build_repaired(G, T, normal_passes=40, surface_passes=25):
 def write(path, X, T, title):
     head = T["head"]
     m = re.search(r"\*TITLE[^\n]*\n(\$[^\n]*\n)?[^\n]*\n", head)
-    head = head[:m.start()] + "*TITLE\n" + title + "\n" + head[m.end():]
+    if m:
+        head = head[:m.start()] + "*TITLE\n" + title + "\n" + head[m.end():]
+    else:
+        head = head.replace("*KEYWORD\n", "*KEYWORD\n*TITLE\n" + title + "\n", 1)
     with open(path, "w", newline="\n") as f:
         f.write(head.replace("\r\n", "\n"))
         f.write("*NODE\n$#   nid               x               y               z      tc      rc\n")

@@ -85,6 +85,7 @@ class Tube:
         d = (P[order] - c) @ n                             # (steps, rails); >= 0 is past the plane
         u = np.empty(P.shape[1])
         short = np.zeros(P.shape[1])
+        self.missed = 0                                    # rails that never come back through the plane
         for r in range(P.shape[1]):
             dd = d[:, r]
             if dd[0] < 0:
@@ -93,6 +94,7 @@ class Tube:
             k = np.nonzero(dd < 0)[0]
             if not len(k):
                 u[r] = U[order[-1]]
+                self.missed += 1
                 continue
             k = k[0]
             t = dd[k - 1] / (dd[k - 1] - dd[k])
@@ -150,6 +152,26 @@ class Tube:
                     half[:, r, k] = np.interp(frac * ell[-1, r], ell[:, r], P[:, r, k])
             out.append(half)
         return np.concatenate([out[0], out[1][1:]])
+
+
+class TrueGridError(Exception):
+    """TrueGrid did not run or wrote nothing. Not something leaving out a contour can fix."""
+
+
+def no_nan(x):
+    """nan and inf become None so the report is plain JSON"""
+    if isinstance(x, dict):
+        return {k: no_nan(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [no_nan(v) for v in x]
+    if isinstance(x, float) and not np.isfinite(x):
+        return None
+    return x
+
+
+def save_report(rec, out):
+    with open(os.path.join(out, "pair_report.json"), "w") as f:
+        json.dump(no_nan(rec), f, indent=1, allow_nan=False)
 
 
 def cuts(a, b):
@@ -230,14 +252,16 @@ def truegrid_wall(X, T, out_dir, name, exe):
     L += ["endpart", "merge", "stp 0.001", "lsdyna keyword", "mof " + os.path.basename(kout), "write", "", "end"]
     open(deck, "w").write("\n".join(L) + "\n")
     with open(deck) as fin, open(os.path.join(out_dir, "manual_wall_truegrid.log"), "w") as fout:
-        subprocess.run([os.path.abspath(exe), "g=nogui"], cwd=out_dir, stdin=fin, stdout=fout, stderr=subprocess.STDOUT, timeout=300)
+        try:
+            subprocess.run([os.path.abspath(exe), "g=nogui"], cwd=out_dir, stdin=fin, stdout=fout, stderr=subprocess.STDOUT, timeout=300)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            raise TrueGridError(f"TrueGrid did not finish ({type(e).__name__}); see manual_wall_truegrid.log")
     for junk in ("tsave", "tsave#", "tsave##", "tghist"):
         if os.path.exists(os.path.join(out_dir, junk)):
             os.remove(os.path.join(out_dir, junk))
     if not os.path.exists(kout):
-        raise RuntimeError("TrueGrid wrote no mesh; see manual_wall_truegrid.log")
-    Xt, Ht, _ = hm.read_k(kout)
-    ids = np.array([i for i in range(1, len(Xt)) if np.any(Xt[i] != 0)])
+        raise TrueGridError("TrueGrid wrote no mesh; see manual_wall_truegrid.log")
+    Xt, Ht, _, ids = hm.read_k(kout, with_ids=True)
     d, j = cKDTree(X[1:hm.N_WALL + 1]).query(Xt[ids])
     ours = j + 1
     to_ours = np.zeros(len(Xt), int)
@@ -262,7 +286,7 @@ def mesh_checks(X, T):
     inner = T["inner"][1:hm.N_WALL + 1]
     th = np.linalg.norm(X[1:hm.N_WALL + 1] - X[inner], axis=1)
     return dict(nodes=int(len(X) - 1), elements=int(len(H)), part2_elements=int(p2.sum()), part3_elements=int((~p2).sum()),
-                negative_volume_elements=int((v <= 0).sum()), smallest_element_mm3=float(v.min()),
+                negative_volume_elements=int((~(v > 0)).sum()), smallest_element_mm3=float(np.nanmin(v)) if np.isfinite(v).any() else None,
                 inverted_elements=int(hm.bad_elements(X, H).sum()),
                 wall_volume_part2_mm3=float(v[p2].sum()), wall_thickness_mm=float(np.median(th[lay == 3])),
                 length_mm=float(arc(G.mean(0))[-1]),
@@ -283,9 +307,9 @@ def one(contours, second, out, name, T, second_solid=None, truegrid=None, leave_
     asked, leave_out = tuple(leave_out), tuple(leave_out) + tuple(x["contour"] for x in landmarks)
     used = contours
     if leave_out:
-        lines = open(contours).read().splitlines()
+        lines = [l for l in open(contours).read().splitlines() if l.strip()]
         used = os.path.join(out, "_contours_used.csv")
-        keep = [lines[0]] + [l for l in lines[1:] if int(float(l.split(",")[0])) not in leave_out]
+        keep = [lines[0]] + [l for l in lines[1:] if int(float(l.replace(",", " ").split()[0])) not in leave_out]
         open(used, "w").write("\n".join(keep) + "\n")
     dense, note = loft(used, DENSE_C, DENSE_L, 4.0)
     if leave_out:
@@ -300,11 +324,11 @@ def one(contours, second, out, name, T, second_solid=None, truegrid=None, leave_
     m = Tube(dense)
 
     # first estimate of the cuts, from the centrelines: which surface runs past the other at each end
-    m_start, m_end, _, _ = cuts(m, a)
-    a_start, a_end, _, _ = cuts(a, m)
+    m_start, m_end, dm0, dm1 = cuts(m, a)
+    a_start, a_end, da0, da1 = cuts(a, m)
     # One cutting plane per end, used for both. It is the plane of the end ring of the surface that stops
     # first, moved in just far enough that every rail of both reaches it.
-    um, ua, moved = [None, None], [None, None], [0.0, 0.0]
+    um, ua, moved, missed = [None, None], [None, None], [0.0, 0.0], [0, 0]
     for end, (m_cut, a_cut) in enumerate(((m_start > 0, a_start > 0), (m_end < m.L, a_end < a.L))):
         first = m if (a_cut and not m_cut) else a           # the surface that stops first at this end
         c, n = first.end_plane(end)
@@ -313,6 +337,7 @@ def one(contours, second, out, name, T, second_solid=None, truegrid=None, leave_
             shift += 0.05
         c = c - shift * n
         um[end], ua[end], moved[end] = m.cross(c, n, end)[0], a.cross(c, n, end)[0], float(shift)
+        missed[end] = int(m.missed + a.missed)
     m_start, m_end, a_start, a_end = float(um[0].mean()), float(um[1].mean()), float(ua[0].mean()), float(ua[1].mean())
     # station 40: the ring of the second surface stays where it is; the manual ring is cut by the plane of that ring
     a_anchor = float(np.clip(a.s[40], a_start + 0.2 * (a_end - a_start), a_start + 0.8 * (a_end - a_start)))
@@ -335,13 +360,15 @@ def one(contours, second, out, name, T, second_solid=None, truegrid=None, leave_
         tg = dict(run=False)
     cm, cs = mesh_checks(XM, T), mesh_checks(XA, T)
     problems = []
+    if sum(missed):
+        problems.append(f"{sum(missed)} rails do not meet the cutting plane")
     for who, c in (("manual", cm), ("second", cs)):
         if c["inverted_elements"]:
             problems.append(f"{who} mesh has {c['inverted_elements']} inverted elements")
         if c["stations_where_surface_doubles_back"]:
             problems.append(f"{who} surface doubles back at stations {c['stations_where_surface_doubles_back']}")
     for who, r in (("manual", rep_m), ("second", rep_a)):
-        if r["largest_move_mm"] > MAX_MOVE:
+        if not r["largest_move_mm"] <= MAX_MOVE:
             problems.append(f"repair moved the {who} surface by {r['largest_move_mm']:.1f} mm")
     if tg["run"] and not tg["used"]:
         problems.append("TrueGrid wall does not match the built wall")
@@ -377,6 +404,8 @@ def one(contours, second, out, name, T, second_solid=None, truegrid=None, leave_
                end_ring_gap_after_mm=dict(start=float(np.linalg.norm(tm.c[0] - ta.c[0])), end=float(np.linalg.norm(tm.c[-1] - ta.c[-1]))),
                overhang_left=left, station40_offset_mm=anchor_off,
                cutting_plane_moved_in_mm=dict(start=moved[0], end=moved[1]),
+               end_ring_to_other_centreline_mm=dict(second_start_to_manual=dm0, second_end_to_manual=dm1,
+                                                    manual_start_to_second=da0, manual_end_to_second=da1),
                end_ring_gap_along_vessel_mm=dict(start=float(abs((tm.c[0] - ta.c[0]) @ ta.end_plane(0)[1])),
                                                  end=float(abs((tm.c[-1] - ta.c[-1]) @ ta.end_plane(1)[1]))),
                before=dict(manual_to_second=distance(GM_full, A0), second_to_manual=distance(A0, GM_full),
@@ -386,7 +415,7 @@ def one(contours, second, out, name, T, second_solid=None, truegrid=None, leave_
                second_surface_moved_by_regridding_mm=distance(GA, A0)["max"],
                manual=cm, second=cs, truegrid_check=tg, repair=dict(manual=rep_m, second=rep_a),
                second_solid_as_given=original)
-    json.dump(rec, open(os.path.join(out, "pair_report.json"), "w"), indent=1)
+    save_report(rec, out)
     return rec
 
 
@@ -395,7 +424,7 @@ def one_with_contours(contours, second, out, name, T, **kw):
     The three contours nearest to the inverted elements are tried one at a time and the first that gives a
     clean manual mesh is kept. The contour left out is recorded in pair_report.json."""
     def failed(r):
-        return (r["manual"]["inverted_elements"] or r["repair"]["manual"]["largest_move_mm"] > MAX_MOVE
+        return (r["manual"]["inverted_elements"] or not r["repair"]["manual"]["largest_move_mm"] <= MAX_MOVE
                 or r["manual"]["stations_where_surface_doubles_back"])
 
     r = one(contours, second, out, name, T, **kw)
@@ -419,5 +448,5 @@ def one_with_contours(contours, second, out, name, T, **kw):
         tried.append(dict(contour=int(k), error=""))
     r = one(contours, second, out, name, T, **kw)
     r["contours_tried_without_success"] = tried
-    json.dump(r, open(os.path.join(out, "pair_report.json"), "w"), indent=1)
+    save_report(r, out)
     return r

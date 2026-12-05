@@ -10,6 +10,7 @@ Node numbering
 standard_layout() makes this numbering from scratch. decode_template() reads it from an existing mesh
 with the same counts, for when node and element ids have to match a mesh made elsewhere.
 """
+import os
 import re
 import numpy as np
 
@@ -21,17 +22,24 @@ N_RING = NR * (NLAYER + 1)                 # 156 nodes in the station-0 ring
 N_NODES = N_WALL + N_RING * EXT_N          # 14040
 
 
-def read_k(path):
-    """nodes (row = node id, row 0 unused), solid elements (id, part, 8 nodes), segments"""
-    nodes, hexes, segs, sec, first = {}, [], [], None, False
+def read_k(path, with_ids=False):
+    """nodes (row = node id, row 0 unused), solid elements (id, part, 8 nodes), segments.
+    with_ids also returns the node ids that are in the file."""
+    nodes, hexes, segs, sec, first, skip = {}, [], [], None, False, 0
     for line in open(path, errors="ignore"):
         t = line.strip()
         if t.startswith("*"):
-            u = t.upper()
-            sec = "n" if u.startswith("*NODE") else "h" if u.startswith("*ELEMENT_SOLID") else "g" if u.startswith("*SET_SEGMENT") else None
+            u = t.upper().split()[0]
+            sec = {"*NODE": "n", "*NODES": "n", "*ELEMENT_SOLID": "h", "*SET_SEGMENT": "g", "*SET_SEGMENT_TITLE": "g"}.get(u)
+            if sec is None and u.startswith(("*NODE_", "*ELEMENT_SOLID_", "*SET_SEGMENT_")):
+                raise ValueError(f"{os.path.basename(path)}: {u} is not read here; use *NODE, *ELEMENT_SOLID and *SET_SEGMENT")
             first = True
+            skip = 1 if u == "*SET_SEGMENT_TITLE" else 0      # the title line
             continue
         if not t or t.startswith("$"):
+            continue
+        if skip:
+            skip -= 1
             continue
         q = t.replace(",", " ").split()
         if sec == "n" and len(q) >= 4:
@@ -43,9 +51,13 @@ def read_k(path):
                 first = False
                 continue
             segs.append([int(x) for x in q[:4]])
+    if not nodes:
+        raise ValueError(f"{os.path.basename(path)} has no *NODE card")
     X = np.zeros((max(nodes) + 1, 3))
     for i, p in nodes.items():
         X[i] = p
+    if with_ids:
+        return X, np.array(hexes), np.array(segs), np.array(sorted(nodes))
     return X, np.array(hexes), np.array(segs)
 
 
@@ -112,9 +124,17 @@ def decode_template(path):
     """the same information as standard_layout(), worked out from an existing mesh: which inner node,
     layer and extension step every node id is. The cards before *NODE and the segment set are reused."""
     from scipy.spatial import cKDTree
+    txt = open(path, errors="ignore").read().replace("\r\n", "\n")
+    up = txt.upper()
+    for card in ("*ELEMENT_SOLID", "*NODE", "*SET_SEGMENT", "*END"):
+        if card not in up:
+            raise ValueError(f"template has no {card} card")
+    if not up.index("*ELEMENT_SOLID") < up.index("*NODE") < up.index("*SET_SEGMENT"):
+        raise ValueError("template must have *ELEMENT_SOLID, then *NODE, then *SET_SEGMENT")
     X, H, S = read_k(path)
     n = len(X) - 1
-    assert n == N_NODES and len(H) == 10413
+    if n != N_NODES or len(H) != 10413:
+        raise ValueError(f"template has {n} nodes and {len(H)} elements; {N_NODES} and 10413 are needed")
     inner = np.zeros(n + 1, int)
     layer = np.full(n + 1, -1)
     step = np.zeros(n + 1, int)
@@ -165,13 +185,7 @@ def decode_template(path):
             vecs.append((X[i] - X[b]) / (best[2] * EXT_STEP))
         drag = np.mean(vecs, axis=0)
         drag /= np.linalg.norm(drag)
-    txt = open(path, errors="ignore").read()
-    for card in ("*ELEMENT_SOLID", "*NODE", "*SET_SEGMENT", "*END"):
-        if card not in txt:
-            raise ValueError(f"template has no {card} card")
-    if not txt.index("*ELEMENT_SOLID") < txt.index("*NODE") < txt.index("*SET_SEGMENT"):
-        raise ValueError("template must have *ELEMENT_SOLID, then *NODE, then *SET_SEGMENT")
-    i_no, i_sg, i_end = txt.index("*NODE"), txt.index("*SET_SEGMENT"), txt.rindex("*END")
+    i_no, i_sg, i_end = up.index("*NODE"), up.index("*SET_SEGMENT"), up.rindex("*END")
     return dict(inner=inner, layer=layer, step=step, hexes=H, segs=S, head=txt[:i_no], seg_text=txt[i_sg:i_end])
 
 
@@ -332,12 +346,12 @@ def build_repaired(G, T, normal_passes=40, surface_passes=25):
 
 
 def write(path, X, T, title):
-    head = T["head"]
+    head = T["head"].replace("\r\n", "\n")
     m = re.search(r"\*TITLE[^\n]*\n(\$[^\n]*\n)?[^\n]*\n", head)
     if m:
         head = head[:m.start()] + "*TITLE\n" + title + "\n" + head[m.end():]
     else:
-        head = head.replace("*KEYWORD\n", "*KEYWORD\n*TITLE\n" + title + "\n", 1)
+        head = re.sub(r"(?im)^(\*KEYWORD[^\n]*\n)", lambda k: k.group(1) + "*TITLE\n" + title + "\n", head, count=1)
     with open(path, "w", newline="\n") as f:
         f.write(head.replace("\r\n", "\n"))
         f.write("*NODE\n$#   nid               x               y               z      tc      rc\n")

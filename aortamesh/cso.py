@@ -29,6 +29,10 @@ def read_rings(path):
             if data[j:j + 4] == I32 and data[j + 8:j + 12] == I32:
                 cur.append(struct.unpack("<3d", data[i + 4:i + 28]))
                 i = j + 16
+                if data[i:i + 4] != VEC3:  # the run of seed points stops here
+                    if len(cur) >= 5:
+                        rings.append(cur)
+                    cur = []
                 continue
             if len(cur) >= 5:              # a VEC3 that is not a seed point ends the contour
                 rings.append(cur)
